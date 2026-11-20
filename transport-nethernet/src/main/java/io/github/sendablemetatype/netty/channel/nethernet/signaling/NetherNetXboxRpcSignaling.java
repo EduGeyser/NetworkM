@@ -627,13 +627,17 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
                 .endpointIdentificationAlgorithm("HTTPS")
                 .build();
         int port = service.getPort() < 0 ? 443 : service.getPort();
+        // This overload is used for its last argument, which disables the Origin header that Netty
+        // adds by default. The captured Education 26.33 client sent none (2026-11-20). The other
+        // arguments are Netty's defaults.
         WebSocketClientHandshaker handshaker = WebSocketClientHandshakerFactory.newHandshaker(
                 service, WebSocketVersion.V13, null, false,
                 new DefaultHttpHeaders()
                         .add("Authorization", token)
                         .add("User-Agent", NetherNetConstants.SIGNALING_USER_AGENT)
                         .add("session-id", UUID.randomUUID().toString())
-                        .add("request-id", UUID.randomUUID().toString()));
+                        .add("request-id", UUID.randomUUID().toString()),
+                65536, true, false, -1, false, false);
 
         return new Bootstrap()
                 .group(eventLoopGroup)

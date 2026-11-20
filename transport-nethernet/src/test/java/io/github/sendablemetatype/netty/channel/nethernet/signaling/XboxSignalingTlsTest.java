@@ -26,14 +26,18 @@ import javax.net.ssl.SSLHandshakeException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.security.cert.CertificateException;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Xbox signaling's TLS against a local WebSocket service. The upgrade request carries the Xbox
@@ -48,6 +52,7 @@ class XboxSignalingTlsTest {
 
     private final EventLoopGroup serverGroup = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
     private final CompletableFuture<String> upgradeToken = new CompletableFuture<>();
+    private final CompletableFuture<Set<String>> upgradeHeaderNames = new CompletableFuture<>();
     private Channel server;
     private LocalService signaling;
 
@@ -90,6 +95,20 @@ class XboxSignalingTlsTest {
         assertEquals(TOKEN, upgradeToken.get(5, TimeUnit.SECONDS));
     }
 
+    @Test
+    void theUpgradeRequestHasNoOriginHeader() throws Exception {
+        X509Bundle authority = TestCertificates.authority();
+        startService(TestCertificates.serverContext(TestCertificates.server(authority, SERVICE_HOST)));
+        signaling = new LocalService(authority);
+
+        signaling.openSocket(TOKEN);
+
+        // Only browsers send Origin; an Education 26.33 client's request, captured 2026-11-20, has none
+        Set<String> names = upgradeHeaderNames.get(5, TimeUnit.SECONDS);
+        assertTrue(names.containsAll(Set.of("authorization", "user-agent", "session-id", "request-id")), names::toString);
+        assertFalse(names.contains("origin"), names::toString);
+    }
+
     private void startService(SslContext context) throws InterruptedException {
         server = new ServerBootstrap()
                 .group(serverGroup)
@@ -102,6 +121,9 @@ class XboxSignalingTlsTest {
                                     @Override
                                     protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest request) {
                                         upgradeToken.complete(request.headers().get(HttpHeaderNames.AUTHORIZATION));
+                                        upgradeHeaderNames.complete(request.headers().names().stream()
+                                                .map(name -> name.toLowerCase(Locale.ROOT))
+                                                .collect(Collectors.toUnmodifiableSet()));
                                     }
                                 });
                     }
