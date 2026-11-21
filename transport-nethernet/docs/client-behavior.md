@@ -1,21 +1,21 @@
 # How real clients behave
 
 What retail Bedrock and Minecraft Education clients actually send and expect over
-NetherNet, and how the vanilla server and the Xbox signaling service answer.
-Several design choices in this transport rest on these facts, so each one says
-which client version it was seen on and where it comes from. Clients change
-between versions: treat anything here as true for the versions named, not
-forever.
+NetherNet, and how the vanilla server answers. Several design choices in this
+transport rest on these facts, so each one says which client version it was
+seen on and where it comes from. Clients change between versions: treat
+anything here as true for the versions named, not forever. How the Xbox
+signaling service behaves is in
+[xbox-signaling-service.md](xbox-signaling-service.md).
 
 Sources:
 
 - **Captured**: logged from real clients against a test build, signatures checked
   offline. The 2026-11-05 captures cover retail 1.26.62 (Windows) over HTTP and
   over Xbox RPC (a friends join), and Education 26.33 over HTTP and over Xbox RPC
-  (a join by connection ID). The 2026-11-08 captures are frames exchanged with the
-  live Xbox RPC signaling service by RpcProbe, a probe that writes the frames
-  NetworkM writes, signed in as an anonymous PlayFab identity and as an Xbox
-  account; the numbers name its steps.
+  (a join by connection ID). The 2026-11-20 captures are an Education 26.33
+  client's own requests on Windows, read through a proxy that decrypts TLS,
+  with HTTP/2 allowed.
 - **Decompiled**: read in the shipped client and BDS binaries.
 - **Measured**: observed on a live vanilla BDS.
 - **Guide**: Mojang's NetherNet onboarding guide.
@@ -44,36 +44,56 @@ Sources:
 | Retail no longer joins over RakNet, probably since 26.60. | retail 26.60 and later | Owner observation (2026-11) |
 | While the Play screen is open, the client sends a LAN discovery request every 2 s from one socket, broadcast on every interface: requests arrived from both the Wi-Fi and the WSL virtual adapter addresses with the same source port. Its LAN offer comes from that same socket. | retail 1.26.63 | Captured (2026-11-07) |
 
-## The Xbox RPC signaling service
+## Reaching Xbox signaling
 
-How Microsoft's JSON-RPC signaling service
-(`wss://signal.franchise.minecraft-services.net/ws/v1.0/messaging/connect`)
-treats the messages sent through it (Captured, 2026-11-08, RpcProbe):
+How a client finds and opens its signaling socket. What the service does with
+sockets and messages is described in
+[xbox-signaling-service.md](xbox-signaling-service.md).
 
-- **Players are addressed by pmid**, the GUID in the `pmid` claim of their
-  MCToken (36 characters, lower case). `toPlayerId` must be a GUID: an 18-digit
-  network ID gets `-32602`, "Deserializing JSON-RPC argument ... to type
-  System.Guid failed", and so does an empty or missing `toPlayerId` (2.2, 4.1,
-  4.2).
-- **A pmid nobody registered** gets `-32000` "Player not registered with the
-  service." with `data.Code` `MissingOrExpiredIdentity` in the same error (2.1).
-  Both name the target: the sender's own token never shows up as an RPC error.
-  No token, a token with an altered signature and an expired token all get HTTP
-  401 at the WebSocket upgrade, body
-  `{"namespace":"ServiceRuntime","code":"Unauthorized",...}` (5.1 to 5.3).
-- **A player who is registered but offline**: the send succeeds
-  (`result: null`), and within seconds the sender gets a
-  `Signaling_ReceiveMessage_v1_0` "From" that player whose `Message` is
-  `{"Code":2,"Message":"Message to player could not be delivered."}` and whose
-  `Id` is the original `messageId` (3.4 and 3.5, 5 s and 60 s after the player
-  left).
-- **The service does not look inside `message`**: text that is not JSON is
-  delivered as it is (4.3). So any message to an offline player brings the
-  notice, a delivery receipt included: a receipt that answered the notice of 3.5
-  got a notice of its own about 0.1 s later (3.6 and 3.7). A host that
-  acknowledges every message would trade receipts and notices with the service
-  for as long as it remembers the player; NetworkM acknowledges only WebRTC
-  signals.
+Minecraft's discovery document offers two ways to find a signaling host. Its
+`signaling` entry contains a host directly. Its `signaling-afd` entry contains
+the address of a configuration service, which returns a host. Which of the two
+a client uses is not known.
+
+- **The discovery request.** Education 26.33 sends
+  `GET https://client.discovery.minecraft-services.net/api/v1.0/discovery/MinecraftEdu/builds/1.26.33`
+  with an empty `Authorization` header and `User-Agent: libhttpclient/1.0.0.0`
+  (Captured, 2026-11-20). Retail requests `MinecraftPE/builds/<version>`
+  (Reported: gophertunnel). The response lists services under
+  `result.serviceEnvironments`. Two of them concern signaling:
+  - `signaling`: `prod.serviceUri` contains one regional host, which was
+    `wss://signaling-tm-northeurope.franchise.minecraft-services.net` in this
+    capture. The entry also has `stunUri` `stun:turn.azure.com:3478` and
+    `turnUri` `turn:turn.azure.com:3478`.
+  - `signaling-afd`: the configuration service. Its `prod.serviceUri` was
+    `https://signaling-afd.franchise.minecraft-services.net` in the responses
+    for `MinecraftPE` (Captured, 2026-11-11, requested by a probe).
+- **The configuration request.** `GET /api/v1.0/configuration` on the
+  `signaling-afd` address, with the MCToken in the `Authorization` header,
+  returns
+  `{"result":{"signalingUri":"wss://signaling-tm-westeurope.franchise.minecraft-services.net","pingFrequency":"00:00:48"}}`.
+  This response was captured on 2026-11-11 by a probe that used an anonymous
+  identity's token, not from a client. According to gophertunnel (PR 434), a
+  client connects to `<signalingUri>/ws/v1.0/messaging/connect` and sends
+  `System_Ping_v1_0` at that frequency (Reported).
+- **What the captures show about the choice.** The Education 26.33 client
+  connected to the host that its discovery response contained under
+  `signaling`. The capture does not show whether it also queried the
+  configuration service (2026-11-20). A retail client on a PC had its socket
+  connected to West Europe at a time when that PC's DNS returned North Europe
+  for `signal.franchise.minecraft-services.net` (Measured, 2026-11-11).
+  Whether a client looks up a host again for every new socket is not known
+  either.
+- **The upgrade request** (Education 26.33, Captured, 2026-11-20) goes to the
+  regional host, `signaling-tm-northeurope.franchise.minecraft-services.net`,
+  over HTTP/1.1. Its TLS hello offers TLS 1.2 at most and no ALPN. Besides the
+  WebSocket headers, the request carries `Authorization: MCToken ...`,
+  `User-Agent: libHttpClient/1.0.0.0`, a `request-id` and a `session-id`. Each
+  ID is one UUID. The user agent is capitalized as shown, whereas the client's
+  other HTTP requests send `libhttpclient`. The captured client sent no
+  `Origin` header. The service responds with 101 and echoes both IDs. NetworkM
+  sends the same headers and disables the `Origin` header that Netty adds by
+  default, to match that request.
 
 ## The client's offer
 

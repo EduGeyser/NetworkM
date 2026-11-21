@@ -17,7 +17,9 @@ to the application; its tests use the SLF4J bridge to Java logging.
 
 What real retail and Education clients send and expect, and how vanilla BDS
 answers, is recorded per version in [docs/client-behavior.md](docs/client-behavior.md).
-Several choices below rest on it.
+How the Xbox signaling service behaves is in
+[docs/xbox-signaling-service.md](docs/xbox-signaling-service.md). Several
+choices below rest on both.
 
 ## Usage
 
@@ -535,6 +537,41 @@ endpoint.addSource(xbox);
 The network ID is kept across reconnects, so join codes and connection IDs stay
 valid; `new NetherNetXboxRpcSignaling(tokens)` picks a random one.
 
+The source looks up which host to connect to. It requests Minecraft's discovery
+document and reads the address of the signaling configuration service from the
+`signaling-afd` entry. The configuration service returns a regional WebSocket
+URL and the interval for `System_Ping`. The source keeps using that host for
+every later socket, because a socket that replaces one in another region can
+leave other regions unable to reach the host
+([signaling service](docs/xbox-signaling-service.md#reconnecting-in-a-different-region)).
+The source gives up on that host when it hasn't had a connection that lasted
+at least a minute for three minutes, counted from the first failure. It then
+looks up a host again on the next attempt. A failed attempt and a connection
+that is lost within its first minute count as failures. A rejected token and a
+reconnect on request don't. A host whose connections each last a minute is
+never given up, even when each of them ends because the service stopped
+answering.
+
+If the discovery request fails, the source uses its built-in address for the
+configuration service. If the configuration request fails, the source uses the
+regional host from the `signaling` entry of the discovery document and keeps
+it like any other host. If neither is available, the source connects that
+attempt to `signal.franchise.minecraft-services.net`, which DNS resolves to one
+of the regions, and looks up a host again on the next attempt.
+
+A lookup runs in the background, and only one runs at a time. An attempt waits
+for it, but only for the time the attempt has left after 10 seconds are set
+aside for the socket. When that time runs out, the attempt connects to the
+generic host name. The lookup still finishes, so a host it finds is kept for
+the next attempt. After a lookup that found no regional host, attempts don't
+wait for the next one. Each attempt connects to the generic host name at once
+while a new lookup runs.
+
+A socket that connected to the generic host name stays connected when a lookup
+finds a host afterwards. The next socket goes to that host, which can be in
+another region. A socket also keeps the `System_Ping` interval that was known
+when it connected.
+
 Failed attempts are retried with backoff (2 s doubling to 2 min, with jitter). A
 lost socket is replaced in place: the network ID, routing and connected players
 stay. A socket counts as lost when the service closes it, it fails, no frame
@@ -545,11 +582,17 @@ returns a `SignalingHealth`: the `SignalingState` (`NEW`, `STARTING`,
 failure and when the next attempt starts. `reconnect()` replaces the socket on
 request.
 
+`CONNECTED` doesn't guarantee that players in every region can reach the host.
+The route probe sends a message to the host's own pmid through the region the
+socket is connected to, so it can't detect another region that has lost track
+of the host
+([signaling service](docs/xbox-signaling-service.md#reconnecting-in-a-different-region)).
+
 TURN credentials come with each socket and are refreshed before they expire;
 `iceServers()` returns the current ones, which every admitted Xbox join uses.
 Xbox signaling does not say where a client is, so a child's address is a
-placeholder until ICE selects a pair. Only the JSON-RPC service is supported;
-the older `signal.franchise` WebSocket is gone from current clients
+placeholder until ICE selects a pair. Only the JSON-RPC protocol is supported.
+The older Type 3 WebSocket protocol is gone from current clients
 ([client behavior](docs/client-behavior.md#signaling-and-fallback)).
 
 The service addresses players by pmid, the GUID in the `pmid` claim of their
@@ -562,7 +605,7 @@ reason. When the service does not know the host, the connect fails as not found.
 Only the WebRTC signals a player sends get a delivery receipt. A message to a
 player who went offline brings a non-delivery notice from the service within
 seconds, a receipt included, so acknowledging anything else could loop
-([client behavior](docs/client-behavior.md#the-xbox-rpc-signaling-service)).
+([signaling service](docs/xbox-signaling-service.md#addressing-and-delivery)).
 When the notice names a join's answer, the join ends at once instead of at its
 handshake timeout; the client cannot connect without the answer.
 
