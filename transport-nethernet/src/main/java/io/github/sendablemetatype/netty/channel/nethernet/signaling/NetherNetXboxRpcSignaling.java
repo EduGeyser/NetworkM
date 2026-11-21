@@ -52,6 +52,7 @@ import java.net.SocketAddress;
 import java.net.URI;
 import java.nio.channels.ClosedChannelException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -64,6 +65,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -91,6 +93,11 @@ import java.util.regex.Pattern;
  * as they are. {@link #health()} and the health listeners report the state; {@link #reconnect()}
  * replaces the socket on request.
  *
+ * <p>The host to connect to comes from {@link XboxServiceLocator}, which looks it up through
+ * Minecraft's discovery and configuration services and also returns the {@code System_Ping}
+ * interval. The same host is reused for every later socket, because a socket that replaces one in
+ * another region can leave other regions unable to reach us.
+ *
  * <p>A socket counts as lost when the service closes it, it fails, no frame arrives for
  * {@value #SILENCE_LIMIT_SECONDS} s (WebSocket pings every {@value #WS_PING_INTERVAL_SECONDS} s
  * guarantee frames on a healthy socket), {@value #RPC_PING_FAILURE_LIMIT} {@code System_Ping}
@@ -117,7 +124,6 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
 
     private static final InternalLogger log = InternalLoggerFactory.getInstance(NetherNetXboxRpcSignaling.class);
     private static final Gson gson = new GsonBuilder().serializeNulls().create();
-    private static final URI SERVICE_URI = URI.create("wss://signal.franchise.minecraft-services.net/ws/v1.0/messaging/connect");
     /**
      * A pmid, the form the service gives players (36 characters, hyphenated). The service reads
      * {@code toPlayerId} as a GUID and refuses a numeric network ID or an empty one with
@@ -132,8 +138,6 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
     static final long WS_PING_INTERVAL_SECONDS = 15;
     /** Three missed pongs. */
     static final long SILENCE_LIMIT_SECONDS = 45;
-    static final long RPC_PING_FIRST_SECONDS = 30;
-    static final long RPC_PING_INTERVAL_SECONDS = 50;
     /** An answered System_Ping proves the RPC layer behind the WebSocket, which a pong does not. */
     static final int RPC_PING_FAILURE_LIMIT = 2;
     /** The service routes a self-addressed message back only while our registration is alive, so
@@ -143,6 +147,11 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
     /** Three probes without an answer on a socket whose route was proven. */
     static final long ROUTE_SILENCE_LIMIT_SECONDS = 90;
     static final long LIVENESS_CHECK_SECONDS = 5;
+    /**
+     * The part of every attempt that is kept for connecting the socket and its credential
+     * exchange. An attempt waits for a lookup of the host only as long as that leaves it.
+     */
+    static final Duration SOCKET_RESERVE = Duration.ofSeconds(10);
     /** TURN refresh when the service states no lifetime, and the longest wait between refreshes. */
     static final long TURN_REFRESH_FALLBACK_SECONDS = 30 * 60;
     static final long TURN_REFRESH_MIN_SECONDS = 1;
@@ -209,6 +218,10 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
     private final String localNetworkId;
     private final EventLoopGroup eventLoopGroup;
     private final SignalingSupervisor supervisor;
+    // Supervises reconnects and opens every socket. It's the socket group's single thread unless
+    // a test replaces it.
+    private final EventExecutor executor;
+    private final XboxServiceLocator locator;
     private final Map<String, PendingRequest> pendingRequests = new ConcurrentHashMap<>();
     private final Map<String, ClientHandler> handlers = new ConcurrentHashMap<>();
     private final Map<JoinKey, XboxJoin> joins = new ConcurrentHashMap<>();
@@ -218,8 +231,13 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
     private volatile NotFoundHandler notFoundHandler;
     private volatile List<IceServer> iceServers = List.of();
 
-    // Guarded by this. The current socket and the credential exchange that makes it usable.
+    // Guarded by this. The current socket, the endpoint it connected to and the credential
+    // exchange that makes it usable.
     private Channel channel;
+    private XboxServiceLocator.Endpoint endpoint;
+    // Whether the current socket has become usable, and when.
+    private boolean usable;
+    private long usableSinceNanos;
     private CompletableFuture<List<IceServer>> connectFuture;
     private boolean closed;
     // Signals from the current socket that arrived before its first TURN credentials. A join
@@ -230,6 +248,9 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
     // Liveness of the current socket; reset when a socket connects.
     private volatile long lastFrameAtNanos;
     private volatile int rpcPingFailures;
+    // The pings sent on the current socket, and the newest one that was answered.
+    private volatile long rpcPingsSent;
+    private volatile long lastAnsweredRpcPing;
     private volatile long routeProvenAtNanos;
     private volatile boolean routeProven;
     private volatile boolean routeProbeUnsupported;
@@ -242,7 +263,8 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
      * @param tokens    asked for the authorization before every connection attempt
      */
     public NetherNetXboxRpcSignaling(String networkId, TokenSupplier tokens) {
-        this(networkId, tokens, new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory()), null);
+        this(networkId, tokens, new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory()), null,
+                new XboxServiceLocator());
     }
 
     /**
@@ -257,12 +279,15 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
     /**
      * @param supervisorExecutor where reconnects are supervised; null for the socket group's one
      *                           thread, which tests replace with an embedded event loop
+     * @param locator            supplies the endpoint for each socket
      */
     NetherNetXboxRpcSignaling(String networkId, TokenSupplier tokens, EventLoopGroup group,
-                              EventExecutor supervisorExecutor) {
+                              EventExecutor supervisorExecutor, XboxServiceLocator locator) {
         this.localNetworkId = Objects.requireNonNull(networkId, "networkId");
         this.eventLoopGroup = Objects.requireNonNull(group, "group");
-        this.supervisor = new SignalingSupervisor(supervisorExecutor != null ? supervisorExecutor : group.next(),
+        this.locator = Objects.requireNonNull(locator, "locator");
+        this.executor = supervisorExecutor != null ? supervisorExecutor : group.next();
+        this.supervisor = new SignalingSupervisor(executor,
                 tokens, new SignalingSupervisor.Connector() {
                     @Override
                     public CompletionStage<?> open(String token) {
@@ -489,6 +514,7 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
         } finally {
             joins.clear();
             pendingRequests.forEach((id, request) -> request.future.completeExceptionally(new ClosedChannelException()));
+            locator.close();
             eventLoopGroup.shutdownGracefully();
         }
     }
@@ -496,7 +522,9 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
     // Socket lifecycle. Called by the supervisor on its executor.
 
     /**
-     * Opens a socket authorized by the token and makes it current.
+     * Opens a socket authorized by the token and makes it current. The endpoint comes from the
+     * locator, which returns at once when it keeps a host. Otherwise it looks one up, and the
+     * attempt waits for that within the time it can spare.
      *
      * @return completes with the ICE servers once the handshake and the TURN exchange are done
      */
@@ -511,16 +539,60 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
             connectFuture = future;
             heldSignals.clear();
         }
+        locator.locate(token, supervisor.attemptTimeLeft().minus(SOCKET_RESERVE)).whenComplete((located, failure) -> {
+            if (failure != null) {
+                future.completeExceptionally(failure);
+                return;
+            }
+            try {
+                // A lookup completes on a thread of its own. Open the channel on its event loop,
+                // so that it is recorded as current before its connection events are handled.
+                executor.execute(() -> openLocated(token, located, future));
+            } catch (RejectedExecutionException e) {
+                future.completeExceptionally(e);
+            }
+        });
+        return future;
+    }
+
+    private void openLocated(String token, XboxServiceLocator.Endpoint located, CompletableFuture<List<IceServer>> future) {
+        synchronized (this) {
+            if (connectFuture != future) {
+                // Aborted or replaced during the lookup.
+                return;
+            }
+        }
         ChannelFuture connect;
         try {
-            connect = connectSocket(token);
+            connect = connectSocket(token, located.service());
         } catch (Exception e) {
+            // Nothing was sent, as when the token isn't a valid header value, so this failure
+            // doesn't count against the host.
             future.completeExceptionally(e);
-            return future;
+            return;
         }
+        Channel opened = connect.channel();
+        // An attempt that never becomes usable counts against the host. A usable connection is
+        // judged when it ends, by how long it lasted, so that a host which accepts sockets and
+        // drops them right away is given up too. A rejected token says nothing about the host, so
+        // it counts neither way.
+        future.whenComplete((servers, error) -> {
+            if (error == null) {
+                synchronized (this) {
+                    if (channel == opened) {
+                        usable = true;
+                        usableSinceNanos = executor.ticker().nanoTime();
+                    }
+                }
+            } else if (!(error instanceof SignalingSupervisor.TokenRejectedException)) {
+                locator.failed(located);
+            }
+        });
         synchronized (this) {
             if (connectFuture == future) {
-                channel = connect.channel();
+                channel = opened;
+                endpoint = located;
+                usable = false;
             } else {
                 connect.channel().close();
             }
@@ -530,12 +602,12 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
                 future.completeExceptionally(f.cause());
             }
         });
-        return future;
     }
 
     /** Connects a new WebSocket to the service with this instance as its last handler. */
-    ChannelFuture connectSocket(String token) throws SSLException {
-        return connectSocket(token, SERVICE_URI, InetSocketAddress.createUnresolved(SERVICE_URI.getHost(), 443), null);
+    ChannelFuture connectSocket(String token, URI service) throws SSLException {
+        int port = service.getPort() < 0 ? 443 : service.getPort();
+        return connectSocket(token, service, InetSocketAddress.createUnresolved(service.getHost(), port), null);
     }
 
     /**
@@ -587,15 +659,24 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
     void abortSocket() {
         Channel current;
         CompletableFuture<List<IceServer>> attempt;
+        XboxServiceLocator.Endpoint aborted;
+        boolean stable;
         synchronized (this) {
             current = channel;
             channel = null;
             attempt = connectFuture;
             connectFuture = null;
+            aborted = endpoint;
+            stable = endedStable();
             heldSignals.clear();
         }
         if (attempt != null && !attempt.isDone()) {
             attempt.completeExceptionally(new ClosedChannelException());
+        }
+        if (stable) {
+            // Replacing a socket on request isn't the host's failure. A connection that lasted
+            // still clears the host's earlier failures.
+            locator.stable(aborted);
         }
         if (current != null) {
             current.close();
@@ -608,6 +689,8 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
      */
     private void loseSocket(Channel source, Throwable cause) {
         CompletableFuture<List<IceServer>> attempt;
+        XboxServiceLocator.Endpoint lost;
+        boolean stable;
         synchronized (this) {
             if (!isCurrentChannel(source)) {
                 return;
@@ -615,18 +698,39 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
             channel = null;
             attempt = connectFuture;
             connectFuture = null;
+            lost = endpoint;
+            stable = endedStable();
             heldSignals.clear();
         }
         if (attempt != null && !attempt.isDone()) {
             attempt.completeExceptionally(cause);
         } else if (attempt != null && !attempt.isCompletedExceptionally()) {
+            if (stable) {
+                locator.stable(lost);
+            } else {
+                locator.failed(lost);
+            }
             supervisor.lost(cause);
         }
         source.close();
     }
 
+    // Called with the lock held, when the current socket ends. Whether it was usable for long
+    // enough to count as a stable connection.
+    private boolean endedStable() {
+        boolean stable = usable
+                && executor.ticker().nanoTime() - usableSinceNanos >= SignalingSupervisor.STABLE_AFTER.toNanos();
+        usable = false;
+        return stable;
+    }
+
     synchronized Channel currentChannel() {
         return channel;
+    }
+
+    /** The interval at which the socket sends System_Ping, as returned for the endpoint it connected to. */
+    private synchronized Duration pingInterval(Channel source) {
+        return source == channel && endpoint != null ? endpoint.pingInterval() : XboxServiceLocator.DEFAULT_PING_INTERVAL;
     }
 
     private synchronized boolean isCurrentChannel(Channel source) {
@@ -647,16 +751,17 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
         log.debug("Xbox signaling WebSocket connected");
         lastFrameAtNanos = now(ctx);
         rpcPingFailures = 0;
+        rpcPingsSent = 0;
+        lastAnsweredRpcPing = 0;
         routeProven = false;
         routeProbeUnsupported = false;
         routeProbesSent = 0;
         routeUnansweredWarned = false;
 
-        scheduleRecurring(ctx, () -> ctx.writeAndFlush(new PingWebSocketFrame()),
-                WS_PING_INTERVAL_SECONDS, WS_PING_INTERVAL_SECONDS);
-        scheduleRecurring(ctx, () -> checkLiveness(ctx), LIVENESS_CHECK_SECONDS, LIVENESS_CHECK_SECONDS);
-        scheduleRecurring(ctx, () -> sendRpcPing(ctx.channel()), RPC_PING_FIRST_SECONDS, RPC_PING_INTERVAL_SECONDS);
-        scheduleRecurring(ctx, () -> sendRouteProbe(ctx), ROUTE_PROBE_INTERVAL_SECONDS, ROUTE_PROBE_INTERVAL_SECONDS);
+        scheduleRecurring(ctx, () -> ctx.writeAndFlush(new PingWebSocketFrame()), Duration.ofSeconds(WS_PING_INTERVAL_SECONDS));
+        scheduleRecurring(ctx, () -> checkLiveness(ctx), Duration.ofSeconds(LIVENESS_CHECK_SECONDS));
+        scheduleRecurring(ctx, () -> sendRpcPing(ctx.channel()), pingInterval(ctx.channel()));
+        scheduleRecurring(ctx, () -> sendRouteProbe(ctx), Duration.ofSeconds(ROUTE_PROBE_INTERVAL_SECONDS));
         refreshTurnCredentials(ctx);
     }
 
@@ -734,11 +839,11 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
     }
 
     /**
-     * Runs a task at a fixed rate while the socket is current and active. It survives its own
-     * exceptions, which would otherwise cancel scheduleAtFixedRate silently, and stops with the
-     * socket.
+     * Runs a task once per period, starting one period from now, for as long as the socket is
+     * current and active. An exception from the task is caught, because it would otherwise cancel
+     * scheduleAtFixedRate silently. The task is cancelled when the socket closes.
      */
-    private void scheduleRecurring(ChannelHandlerContext ctx, Runnable task, long initialDelaySeconds, long periodSeconds) {
+    private void scheduleRecurring(ChannelHandlerContext ctx, Runnable task, Duration period) {
         trackSocketTask(ctx, ctx.executor().scheduleAtFixedRate(() -> {
             if (!isCurrentChannel(ctx.channel()) || !ctx.channel().isActive()) {
                 return;
@@ -748,7 +853,7 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
             } catch (Throwable t) {
                 log.warn("Xbox signaling task failed; it keeps running: {}", t.getMessage());
             }
-        }, initialDelaySeconds, periodSeconds, TimeUnit.SECONDS));
+        }, period.toNanos(), period.toNanos(), TimeUnit.NANOSECONDS));
     }
 
     private void scheduleOnce(ChannelHandlerContext ctx, Runnable task, long delaySeconds) {
@@ -790,6 +895,7 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
     }
 
     private void sendRpcPing(Channel source) {
+        long ping = ++rpcPingsSent;
         sendJsonRpcRequest(NetherNetConstants.XBOX_RPC_METHOD_PING, new JsonObject()).whenComplete((result, error) -> {
             if (!isCurrentChannel(source)) {
                 return;
@@ -797,7 +903,11 @@ public class NetherNetXboxRpcSignaling extends SimpleChannelInboundHandler<TextW
             if (error == null || error instanceof RpcResponseException) {
                 // An error reply still proves the RPC layer answers.
                 rpcPingFailures = 0;
-            } else if (error instanceof TimeoutException && ++rpcPingFailures >= RPC_PING_FAILURE_LIMIT) {
+                lastAnsweredRpcPing = Math.max(lastAnsweredRpcPing, ping);
+            } else if (error instanceof TimeoutException && ping > lastAnsweredRpcPing
+                    && ++rpcPingFailures >= RPC_PING_FAILURE_LIMIT) {
+                // A ping older than an answered one doesn't count. When the ping interval is
+                // shorter than the request timeout, its timeout arrives after the later answer.
                 loseSocket(source, new TimeoutException(
                         RPC_PING_FAILURE_LIMIT + " System_Ping requests in a row went unanswered"));
             }

@@ -77,6 +77,7 @@ final class SignalingSupervisor {
     private boolean refreshToken;
     private long attemptId;
     private boolean attemptRunning;
+    private long attemptStartedNanos;
     /** Completed by the attempt in progress, or by the next one when none is running. */
     private CompletableFuture<Void> outcome;
     /** The attempt's deadline while it runs, or the timer for the next attempt. */
@@ -209,6 +210,16 @@ final class SignalingSupervisor {
         });
     }
 
+    /**
+     * How much of the running attempt's deadline is left, or the whole deadline while no attempt
+     * runs. Called on the executor, by the connector.
+     */
+    Duration attemptTimeLeft() {
+        return attemptRunning
+                ? ATTEMPT_TIMEOUT.minusNanos(executor.ticker().nanoTime() - attemptStartedNanos)
+                : ATTEMPT_TIMEOUT;
+    }
+
     private void attemptNow() {
         cancelTimer();
         if (closed) {
@@ -219,6 +230,7 @@ final class SignalingSupervisor {
         }
         long id = ++attemptId;
         attemptRunning = true;
+        attemptStartedNanos = executor.ticker().nanoTime();
         boolean refresh = refreshToken;
         refreshToken = false;
         timer = executor.schedule(() -> attemptFailed(id, new TimeoutException(

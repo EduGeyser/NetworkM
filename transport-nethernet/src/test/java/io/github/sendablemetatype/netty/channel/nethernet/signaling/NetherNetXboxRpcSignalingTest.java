@@ -30,7 +30,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
+import java.net.URI;
 import java.nio.channels.ClosedChannelException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -39,12 +41,14 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -58,6 +62,27 @@ class NetherNetXboxRpcSignalingTest {
     private final List<Boolean> tokenRequests = new ArrayList<>();
     private CompletableFuture<String> pendingToken;
     private boolean tokenCarriesPlayerId = true;
+    /** What the configuration service answers when the locator asks where to connect. */
+    private String region = "westeurope";
+    private String pingFrequency = "00:00:48";
+    private int configurationRequests;
+    /** While set, a lookup waits in {@link #deferredLookups} as it would run on its own thread. */
+    private boolean deferLookups;
+    private final List<Runnable> deferredLookups = new ArrayList<>();
+    private final XboxServiceLocator locator = new XboxServiceLocator((uri, authorization) -> {
+        if (uri.equals(XboxServiceLocator.DISCOVERY)) {
+            // The locator then asks the configuration service at its known address.
+            throw new IOException("No discovery service in these tests");
+        }
+        configurationRequests++;
+        return configuration();
+    }, () -> loop.eventLoop().ticker().nanoTime(), lookup -> {
+        if (deferLookups) {
+            deferredLookups.add(lookup);
+        } else {
+            lookup.run();
+        }
+    });
     private final Signaling signaling = new Signaling();
     private final RecordingSink sink = new RecordingSink();
 
@@ -149,7 +174,226 @@ class NetherNetXboxRpcSignalingTest {
         assertFalse(reconnected.isCompletedExceptionally());
     }
 
+    // Where the socket connects.
+
+    @Test
+    void aReplacementSocketGoesToTheHostOfTheFirstOne() {
+        EmbeddedChannel first = connect(turnResult(0));
+        loop.advanceTimeBy(SignalingSupervisor.STABLE_AFTER.toSeconds(), TimeUnit.SECONDS);
+        region = "northeurope";
+
+        first.writeInbound(new CloseWebSocketFrame(1001, "Signaling server instance is shutting down."));
+        run();
+
+        assertEquals(List.of(service("westeurope"), service("westeurope")), signaling.servicesUsed);
+        assertEquals(1, configurationRequests, "the service is not asked where to connect again");
+    }
+
+    @Test
+    void attemptsThatFailForThreeMinutesAskTheServicesWhereToConnectAgain() {
+        signaling.start();
+        run();
+        region = "northeurope";
+
+        failEveryAttemptFor(XboxServiceLocator.FAILING_BEFORE_ASKING_AGAIN, () -> new IOException("Connection reset"));
+
+        assertWestUntilTheLastAttemptWentNorth();
+    }
+
+    @Test
+    void aSlowTokenLeavesTheRestOfTheAttemptToTheSocket() {
+        deferLookups = true;
+        pendingToken = new CompletableFuture<>();
+        signaling.start();
+        run();
+        advanceLoop(Duration.ofSeconds(22));
+
+        pendingToken.complete(token(1));
+        run();
+
+        URI withoutRegion = URI.create("wss://signal.franchise.minecraft-services.net/ws/v1.0/messaging/connect");
+        assertEquals(List.of(withoutRegion), signaling.servicesUsed,
+                "waiting for the lookup would leave the socket too little of the attempt");
+
+        runDeferredLookups();
+        assertEquals(1, configurationRequests, "the lookup started although the attempt couldn't wait for it");
+        signaling.sockets.getLast().pipeline().fireExceptionCaught(new IOException("Connection reset"));
+        run();
+        advanceLoop(signaling.health().retryIn());
+        assertEquals(List.of(withoutRegion, service("westeurope")), signaling.servicesUsed,
+                "the lookup ran meanwhile, so the next socket goes to the host it found");
+    }
+
+    @Test
+    void aRefusedTokenDoesNotCountAgainstTheHost() {
+        signaling.start();
+        run();
+        region = "northeurope";
+
+        for (int round = 0; round < 2; round++) {
+            failEveryAttemptFor(XboxServiceLocator.FAILING_BEFORE_ASKING_AGAIN, NetherNetXboxRpcSignalingTest::refusedToken);
+        }
+
+        assertEquals(Set.of(service("westeurope")), Set.copyOf(signaling.servicesUsed));
+        assertEquals(1, configurationRequests);
+    }
+
+    @Test
+    void aHostWhoseConnectionsNeverLastAMinuteIsGivenUp() {
+        signaling.start();
+        run();
+        region = "northeurope";
+
+        long end = loop.eventLoop().ticker().nanoTime() + XboxServiceLocator.FAILING_BEFORE_ASKING_AGAIN.toNanos();
+        do {
+            dropRightAfterItBecomesUsable(signaling.sockets.getLast());
+        } while (loop.eventLoop().ticker().nanoTime() < end);
+
+        assertWestUntilTheLastAttemptWentNorth();
+    }
+
+    @Test
+    void aConnectionThatLastsAMinuteClearsTheFailuresOfItsHost() {
+        signaling.start();
+        run();
+        region = "northeurope";
+
+        failEveryAttemptFor(Duration.ZERO, () -> new IOException("Connection reset"));
+        EmbeddedChannel lasting = signaling.sockets.getLast();
+        handshake(lasting, turnResult(0));
+        advanceLoop(SignalingSupervisor.STABLE_AFTER);
+        lasting.writeInbound(new CloseWebSocketFrame(1001, "Signaling server instance is shutting down."));
+        run();
+        failTheNextAttemptThreeMinutesLater();
+
+        assertEquals(Set.of(service("westeurope")), Set.copyOf(signaling.servicesUsed),
+                "the failure before the connection no longer counts");
+        assertEquals(1, configurationRequests);
+    }
+
+    @Test
+    void aConnectionThatLastedAMinuteClearsTheFailuresWhenItIsReplacedOnRequest() {
+        signaling.start();
+        run();
+        region = "northeurope";
+
+        failEveryAttemptFor(Duration.ZERO, () -> new IOException("Connection reset"));
+        handshake(signaling.sockets.getLast(), turnResult(0));
+        advanceLoop(SignalingSupervisor.STABLE_AFTER);
+        signaling.reconnect();
+        run();
+        failTheNextAttemptThreeMinutesLater();
+
+        assertEquals(Set.of(service("westeurope")), Set.copyOf(signaling.servicesUsed),
+                "the failure before the connection no longer counts");
+        assertEquals(1, configurationRequests);
+    }
+
+    @Test
+    void aFailureBeforeAnythingIsSentDoesNotCountAgainstTheHost() {
+        signaling.connectFailure = new IllegalArgumentException("a header value contains a prohibited character");
+        signaling.start();
+        run();
+        region = "northeurope";
+
+        long end = loop.eventLoop().ticker().nanoTime() + 2 * XboxServiceLocator.FAILING_BEFORE_ASKING_AGAIN.toNanos();
+        while (loop.eventLoop().ticker().nanoTime() < end) {
+            advanceLoop(signaling.health().retryIn());
+        }
+        signaling.connectFailure = null;
+        advanceLoop(signaling.health().retryIn());
+
+        assertEquals(List.of(service("westeurope")), signaling.servicesUsed);
+        assertEquals(1, configurationRequests);
+    }
+
+    @Test
+    void aRefusedTokenDoesNotClearTheFailuresOfTheHost() {
+        signaling.start();
+        run();
+        region = "northeurope";
+
+        long end = loop.eventLoop().ticker().nanoTime() + XboxServiceLocator.FAILING_BEFORE_ASKING_AGAIN.toNanos();
+        failEveryAttemptFor(Duration.ZERO, () -> new IOException("Connection reset"));
+        failEveryAttemptUntil(end, NetherNetXboxRpcSignalingTest::refusedToken);
+
+        assertWestUntilTheLastAttemptWentNorth();
+    }
+
+    @Test
+    void aLookupThatEndsOnItsOwnThreadLeavesOpeningTheSocketToTheSignalingThread() {
+        deferLookups = true;
+        signaling.start();
+        run();
+
+        runDeferredLookups();
+        assertTrue(signaling.sockets.isEmpty(), "the socket's own thread opens it, so none of its events comes first");
+
+        run();
+        handshake(signaling.sockets.getFirst(), turnResult(0));
+        assertEquals(SignalingState.CONNECTED, signaling.health().state());
+    }
+
+    @Test
+    void aLookupThatEndsAfterItsAttemptTimedOutOpensNoSocket() {
+        deferLookups = true;
+        signaling.start();
+        run();
+        advanceLoop(SignalingSupervisor.ATTEMPT_TIMEOUT);
+
+        runDeferredLookups();
+        run();
+        assertTrue(signaling.sockets.isEmpty());
+
+        advanceLoop(signaling.health().retryIn());
+        assertEquals(List.of(service("westeurope")), signaling.servicesUsed);
+    }
+
     // Liveness.
+
+    @Test
+    void systemPingIsSentAsOftenAsTheServiceAsks() {
+        pingFrequency = "00:00:20.5000000";
+        EmbeddedChannel socket = connect(turnResult(0));
+
+        List<Long> sentAfterMillis = new ArrayList<>();
+        for (long elapsed = 500; elapsed <= 70_000; elapsed += 500) {
+            socket.advanceTimeBy(500, TimeUnit.MILLISECONDS);
+            run();
+            for (JsonObject request : drain(socket)) {
+                if (NetherNetConstants.XBOX_RPC_METHOD_PING.equals(method(request))) {
+                    sentAfterMillis.add(elapsed);
+                    respond(socket, request.get("id").getAsString(), "result", new JsonObject());
+                }
+            }
+            socket.writeInbound(new PongWebSocketFrame());
+            run();
+        }
+
+        assertEquals(List.of(20_500L, 41_000L, 61_500L), sentAfterMillis);
+    }
+
+    @Test
+    void anUnansweredPingOlderThanAnAnsweredOneDoesNotCount() {
+        pingFrequency = "00:00:05";
+        EmbeddedChannel socket = connect(turnResult(0));
+
+        int pings = 0;
+        for (long elapsed = 500; elapsed <= 40_000; elapsed += 500) {
+            socket.advanceTimeBy(500, TimeUnit.MILLISECONDS);
+            run();
+            for (JsonObject request : drain(socket)) {
+                if (NetherNetConstants.XBOX_RPC_METHOD_PING.equals(method(request)) && (++pings == 2 || pings == 4)) {
+                    respond(socket, request.get("id").getAsString(), "result", new JsonObject());
+                }
+            }
+            socket.writeInbound(new PongWebSocketFrame());
+            run();
+        }
+
+        assertEquals(SignalingState.CONNECTED, signaling.health().state(),
+                "pings 1 and 3 time out after pings 2 and 4 were answered");
+    }
 
     @Test
     void anyInboundFrameKeepsTheSocketAliveAndSilenceReplacesIt() {
@@ -169,7 +413,7 @@ class NetherNetXboxRpcSignalingTest {
     void twoUnansweredSystemPingsReplaceTheSocket() {
         EmbeddedChannel socket = connect(turnResult(0));
 
-        for (int step = 0; step < 24 && signaling.health().state() == SignalingState.CONNECTED; step++) {
+        for (int step = 0; step < 30 && signaling.health().state() == SignalingState.CONNECTED; step++) {
             advanceSocket(socket, 5);
             drain(socket);
             if (socket.isOpen()) {
@@ -729,18 +973,25 @@ class NetherNetXboxRpcSignalingTest {
     private final class Signaling extends NetherNetXboxRpcSignaling {
         private final List<EmbeddedChannel> sockets = new ArrayList<>();
         private final List<String> tokensUsed = new ArrayList<>();
+        private final List<URI> servicesUsed = new ArrayList<>();
+        /** While set, no socket can be opened, as when the token isn't a valid header value. */
+        private RuntimeException connectFailure;
 
         private Signaling() {
             super("local", refresh -> {
                 tokenRequests.add(refresh);
                 return pendingToken != null ? pendingToken
                         : CompletableFuture.completedFuture(token(tokenRequests.size()));
-            }, new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory()), loop.eventLoop());
+            }, new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory()), loop.eventLoop(), locator);
         }
 
         @Override
-        ChannelFuture connectSocket(String token) {
+        ChannelFuture connectSocket(String token, URI service) {
+            if (connectFailure != null) {
+                throw connectFailure;
+            }
             tokensUsed.add(token);
+            servicesUsed.add(service);
             EmbeddedChannel socket = new EmbeddedChannel();
             socket.freezeTime();
             socket.pipeline().addLast(this);
@@ -753,6 +1004,56 @@ class NetherNetXboxRpcSignalingTest {
     private static final class RpcLimits {
         static final long SILENCE = NetherNetXboxRpcSignaling.SILENCE_LIMIT_SECONDS;
         static final long CHECK = NetherNetXboxRpcSignaling.LIVENESS_CHECK_SECONDS;
+    }
+
+    /** Fails the socket of every attempt until the time has passed, and at least one. */
+    private void failEveryAttemptFor(Duration time, Supplier<Throwable> failure) {
+        failEveryAttemptUntil(loop.eventLoop().ticker().nanoTime() + time.toNanos(), failure);
+    }
+
+    /** Fails the socket of every attempt until the loop's clock reaches the time, and at least one. */
+    private void failEveryAttemptUntil(long end, Supplier<Throwable> failure) {
+        do {
+            signaling.sockets.getLast().pipeline().fireExceptionCaught(failure.get());
+            run();
+            advanceLoop(signaling.health().retryIn());
+        } while (loop.eventLoop().ticker().nanoTime() < end);
+    }
+
+    /** The socket becomes usable, then the service closes it, and the next attempt starts. */
+    private void dropRightAfterItBecomesUsable(EmbeddedChannel socket) {
+        handshake(socket, turnResult(0));
+        socket.writeInbound(new CloseWebSocketFrame(1001, "Signaling server instance is shutting down."));
+        run();
+        advanceLoop(signaling.health().retryIn());
+    }
+
+    /** The attempt that is running times out after three minutes, and the one after it starts. */
+    private void failTheNextAttemptThreeMinutesLater() {
+        advanceLoop(XboxServiceLocator.FAILING_BEFORE_ASKING_AGAIN);
+        advanceLoop(signaling.health().retryIn());
+    }
+
+    /** Every attempt went to the first host, except the last one, which followed a new lookup. */
+    private void assertWestUntilTheLastAttemptWentNorth() {
+        List<URI> used = signaling.servicesUsed;
+        assertEquals(Set.of(service("westeurope")), Set.copyOf(used.subList(0, used.size() - 1)));
+        assertEquals(service("northeurope"), used.getLast());
+    }
+
+    private static Throwable refusedToken() {
+        return new WebSocketClientHandshakeException("Invalid handshake response",
+                new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.UNAUTHORIZED));
+    }
+
+    /** What the configuration service answers at the moment. */
+    private String configuration() {
+        return "{\"result\":{\"signalingUri\":\"wss://signaling-tm-" + region
+                + ".franchise.minecraft-services.net\",\"pingFrequency\":\"" + pingFrequency + "\"}}";
+    }
+
+    private static URI service(String region) {
+        return URI.create("wss://signaling-tm-" + region + ".franchise.minecraft-services.net/ws/v1.0/messaging/connect");
     }
 
     private String token(int number) {
@@ -832,6 +1133,13 @@ class NetherNetXboxRpcSignalingTest {
     private void advanceLoop(Duration duration) {
         loop.advanceTimeBy(duration.toNanos(), TimeUnit.NANOSECONDS);
         run();
+    }
+
+    /** Runs the lookups that were deferred, as their own thread would while the loop does other work. */
+    private void runDeferredLookups() {
+        List<Runnable> lookups = List.copyOf(deferredLookups);
+        deferredLookups.clear();
+        lookups.forEach(Runnable::run);
     }
 
     private void run() {

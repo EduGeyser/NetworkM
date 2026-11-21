@@ -42,7 +42,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  */
 @Timeout(20)
 class XboxSignalingTlsTest {
-    private static final String SERVICE_HOST = "signal.test";
+    /** Never resolved: the socket connects to the local service whatever the name. */
+    private static final String SERVICE_HOST = "signaling-tm-test.franchise.minecraft-services.net";
     private static final String TOKEN = "MCToken test";
 
     private final EventLoopGroup serverGroup = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
@@ -123,14 +124,16 @@ class XboxSignalingTlsTest {
 
         private LocalService(X509Bundle authority) {
             super("local", refresh -> CompletableFuture.completedFuture(TOKEN),
-                    new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory()), null);
+                    new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory()), null,
+                    new XboxServiceLocator((uri, authorization) -> "{\"result\":{\"signalingUri\":\"wss://" + SERVICE_HOST + "\"}}",
+                            System::nanoTime, Runnable::run));
             this.authority = authority;
         }
 
         @Override
-        ChannelFuture connectSocket(String token) {
+        ChannelFuture connectSocket(String token, URI located) {
             int port = ((InetSocketAddress) server.localAddress()).getPort();
-            URI service = URI.create("wss://" + SERVICE_HOST + ":" + port + "/ws/v1.0/messaging/connect");
+            URI service = URI.create("wss://" + located.getHost() + ":" + port + located.getPath());
             try {
                 ChannelFuture connect = connectSocket(token, service, server.localAddress(),
                         authority.toTrustManagerFactory());
