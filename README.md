@@ -85,6 +85,8 @@ With no argument the script stages the Java API. A classifier argument also buil
 
 FreeBSD and additional Linux classifiers need a matching host C/C++ toolchain, CMake, OpenSSL development headers and a JDK for the binding build. Android has a separate AAR and runs ART. iOS requires a native application runtime and packaging. NetworkM itself requires a Java 25 runtime. Neither mobile target has been qualified for NetworkM.
 
+For a working Linux or FreeBSD Java 25 port without a predefined Gradle classifier, stage the Java API with `native/stage-binding.sh`. In `native/libdatachannel-java`, run `sh jni/build-posix.sh "$classifier" 0.24.6.0-networkm.1 Release 2` with the host's OS, libc where applicable, and CPU classifier. Start the JVM with `-Djava.library.path=/absolute/path/to/build/dockcross/<classifier>/native`. The binding also accepts an absolute library filename in `-Dlibdatachannel.native.datachannel-java.path`. Both paths allow a consumer to provide a matching native independently of the bundled classifier list.
+
 Use `-PdataChannelNativePlatform=macos-arm64` to run the common engine conformance suite. Also set `-PwebrtcNativePlatform=macos-aarch64` for cross-engine negotiation and shutdown tests. See [native co-loading](docs/native-co-loading.md) for the binary audit and its runtime coverage.
 
 Java 25 to 27 print a warning when the native library loads, and a future Java
