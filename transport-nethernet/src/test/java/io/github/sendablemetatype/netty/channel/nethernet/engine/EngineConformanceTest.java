@@ -113,7 +113,11 @@ public abstract class EngineConformanceTest {
 
     @Test
     void messagesFlowBothWaysOnBothLinksAndEverySendCompletes() throws Exception {
-        Pair pair = connect(true, answererConfig());
+        exchangeMessages(engine, engine);
+    }
+
+    static void exchangeMessages(NetherNetEngine offerer, NetherNetEngine answerer) throws Exception {
+        Pair pair = connect(offerer, answerer, true, config(Role.OFFERER), config(Role.ANSWERER));
         List<Throwable> results = Collections.synchronizedList(new ArrayList<>());
 
         for (Side from : List.of(pair.client, pair.server)) {
@@ -478,10 +482,15 @@ public abstract class EngineConformanceTest {
     }
 
     private Pair connect(boolean trickle, PeerConfig clientConfig, PeerConfig serverConfig) throws Exception {
+        return connect(engine, engine, trickle, clientConfig, serverConfig);
+    }
+
+    private static Pair connect(NetherNetEngine offerer, NetherNetEngine answerer, boolean trickle,
+                                PeerConfig clientConfig, PeerConfig serverConfig) throws Exception {
         Side client = new Side("client");
         Side server = new Side("server");
-        client.peer = engine.createPeer(clientConfig, client);
-        server.peer = engine.createPeer(serverConfig, server);
+        client.peer = offerer.createPeer(clientConfig, client);
+        server.peer = answerer.createPeer(serverConfig, server);
         client.links.put(RELIABLE, client.peer.openChannel(ChannelParameters.reliable(RELIABLE)));
         client.links.put(UNRELIABLE, client.peer.openChannel(ChannelParameters.unreliable(UNRELIABLE)));
         if (trickle) {
