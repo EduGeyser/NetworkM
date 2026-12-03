@@ -141,7 +141,7 @@ public abstract class EngineConformanceTest {
     void aTextMessageArrivesAsTextAndNotAsBinary() throws Exception {
         Pair pair = connect(true, answererConfig());
         DataLink link = pair.client.links.get(RELIABLE);
-        byte[] text = "text".getBytes(StandardCharsets.UTF_8);
+        byte[] text = new byte[]{'t', 0, (byte) 0xff, 'x'};
         byte[] binary = "binary".getBytes(StandardCharsets.UTF_8);
 
         sendText(link, text);
