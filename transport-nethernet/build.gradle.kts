@@ -1,5 +1,6 @@
 description = "NetherNet transport for Netty"
 
+val dataChannelNativePlatform = providers.gradleProperty("dataChannelNativePlatform")
 val webrtcNativePlatform = providers.gradleProperty("webrtcNativePlatform")
 
 dependencies {
@@ -10,6 +11,7 @@ dependencies {
     // PROXY protocol headers in front of HTTP signaling
     implementation(libs.netty.codec.haproxy)
     api(libs.webrtc.java)
+    implementation(libs.libdatachannel)
 
     implementation(libs.gson)
     implementation(libs.jose4j)
@@ -25,6 +27,10 @@ dependencies {
     testRuntimeOnly(libs.junit.platform.launcher)
     testRuntimeOnly(libs.slf4j.jdk14)
 
+    if (dataChannelNativePlatform.isPresent) {
+        val binding = libs.libdatachannel.get()
+        testRuntimeOnly("${binding.module}:${binding.versionConstraint.requiredVersion}:${dataChannelNativePlatform.get()}")
+    }
     if (webrtcNativePlatform.isPresent) {
         val webrtc = libs.webrtc.java.get()
         testRuntimeOnly("${webrtc.module.group}:${webrtc.module.name}:${webrtc.versionConstraint.requiredVersion}:${webrtcNativePlatform.get()}")
@@ -36,6 +42,10 @@ dependencies {
 }
 
 tasks.test {
+    systemProperty("datachannel.nativeTests", dataChannelNativePlatform.isPresent.toString())
+    if (dataChannelNativePlatform.isPresent) {
+        jvmArgs("--enable-native-access=ALL-UNNAMED")
+    }
     systemProperty("webrtc.nativeTests", webrtcNativePlatform.isPresent.toString())
     if (webrtcNativePlatform.isPresent) {
         jvmArgs("--enable-native-access=ALL-UNNAMED")
