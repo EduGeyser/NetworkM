@@ -24,14 +24,12 @@ choices below rest on both.
 ## Usage
 
 > [!IMPORTANT]
-> This library requires the platform-specific WebRTC native libraries at runtime. See the [WebRTC usage guide](https://github.com/EduGeyser/webrtc-java#usage) for instructions on how to include the native libraries in your project.
+> Include at least one native engine for the runtime platform. See [choosing an engine](../README.md#choosing-an-engine-on-the-development-branch) for coordinates, classifiers and local builds.
 
 ### Engine
 
 Channels never touch libwebrtc directly. They run on a `NetherNetEngine`
-(package `engine`), which creates peers and the shared ICE port. The default
-engine is `WebRtcEngine` (package `engine.webrtc`), built with
-`WebRtcEngine.builder()`:
+(package `engine`), which creates peers and the shared ICE port. The default selector prefers libwebrtc and falls back to libdatachannel. Configure the libwebrtc implementation with `WebRtcEngine.builder()` and these settings.
 
 | Builder method | Default | What it sets |
 | --- | --- | --- |
@@ -40,7 +38,7 @@ engine is `WebRtcEngine` (package `engine.webrtc`), built with
 | `fieldTrials(Map)` | none | WebRTC field trials for every factory. |
 | `nativeLogThreshold(Severity)` | `WARNING` | The lowest native severity that reaches SLF4J, see [Native log](#native-log). |
 
-No native resources exist until the first peer or endpoint needs them.
+The selector loads the chosen binding before returning the engine. The libwebrtc builder also supports lazy loading with `build()`.
 
 An engine has exactly one owner, which closes it. Every channel constructor and
 every `NetherNetChannelFactory` method makes the ownership explicit:

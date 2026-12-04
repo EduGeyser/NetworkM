@@ -451,6 +451,14 @@ public final class WebRtcEngine implements NetherNetEngine {
             return this;
         }
 
+        /** Loads the binding before creating an engine so selection can detect an unavailable native. */
+        public WebRtcEngine buildInitialized() {
+            NativeLogBridge.configureThreshold(nativeLogThreshold);
+            // Initializing the public factory runs the binding's platform-specific native loader.
+            io.github.sendablemetatype.webrtc.PeerConnectionFactory.builder();
+            return build();
+        }
+
         /**
          * Builds the engine. No native resources exist until the first peer
          * or endpoint needs them.

@@ -43,11 +43,15 @@ final class NativeLogBridge {
         if (threshold == Severity.NONE) {
             return;
         }
-        if (System.getProperty(SEVERITY_PROPERTY) == null) {
-            System.setProperty(SEVERITY_PROPERTY, threshold.name());
-        }
+        configureThreshold(threshold);
         thresholds.add(threshold);
         update();
+    }
+
+    static synchronized void configureThreshold(Severity threshold) {
+        if (threshold != Severity.NONE && System.getProperty(SEVERITY_PROPERTY) == null) {
+            System.setProperty(SEVERITY_PROPERTY, threshold.name());
+        }
     }
 
     /** Withdraws a threshold given to {@link #acquire}. */

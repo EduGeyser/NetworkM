@@ -1,5 +1,6 @@
 description = "NetherNet transport for Netty"
 
+val dataChannelNativePlatform = providers.gradleProperty("dataChannelNativePlatform")
 val webrtcNativePlatform = providers.gradleProperty("webrtcNativePlatform")
 
 dependencies {
@@ -10,6 +11,7 @@ dependencies {
     // PROXY protocol headers in front of HTTP signaling
     implementation(libs.netty.codec.haproxy)
     api(libs.webrtc.java)
+    implementation(libs.libdatachannel)
 
     implementation(libs.gson)
     implementation(libs.jose4j)
@@ -25,6 +27,10 @@ dependencies {
     testRuntimeOnly(libs.junit.platform.launcher)
     testRuntimeOnly(libs.slf4j.jdk14)
 
+    if (dataChannelNativePlatform.isPresent) {
+        val binding = libs.libdatachannel.get()
+        testRuntimeOnly("${binding.module}:${binding.versionConstraint.requiredVersion}:${dataChannelNativePlatform.get()}")
+    }
     if (webrtcNativePlatform.isPresent) {
         val webrtc = libs.webrtc.java.get()
         testRuntimeOnly("${webrtc.module.group}:${webrtc.module.name}:${webrtc.versionConstraint.requiredVersion}:${webrtcNativePlatform.get()}")
@@ -36,6 +42,10 @@ dependencies {
 }
 
 tasks.test {
+    systemProperty("datachannel.nativeTests", dataChannelNativePlatform.isPresent.toString())
+    if (dataChannelNativePlatform.isPresent) {
+        jvmArgs("--enable-native-access=ALL-UNNAMED")
+    }
     systemProperty("webrtc.nativeTests", webrtcNativePlatform.isPresent.toString())
     if (webrtcNativePlatform.isPresent) {
         jvmArgs("--enable-native-access=ALL-UNNAMED")
@@ -77,4 +87,30 @@ tasks.register<JavaExec>("echoBenchmark") {
     systemProperty("echoBenchmark.natives",
         "webrtc-java ${libs.webrtc.java.get().versionConstraint.requiredVersion}, ${webrtcNativePlatform.getOrElse("none")}")
     onlyIf("webrtc-java natives are on the classpath (-PwebrtcNativePlatform)") { webrtcNativePlatform.isPresent }
+}
+
+// A loaded library cannot be removed from a JVM. Exercise the user's actual classpath choices in
+// separate processes, including a machine that has only the fallback binding and its native.
+if (webrtcNativePlatform.isPresent && dataChannelNativePlatform.isPresent) {
+    val webrtcVersion = libs.webrtc.java.get().versionConstraint.requiredVersion
+    val webrtcJar = "webrtc-java-$webrtcVersion-${webrtcNativePlatform.get()}.jar"
+    val dataVersion = libs.libdatachannel.get().versionConstraint.requiredVersion
+    val dataJar = "libdatachannel-java-$dataVersion-${dataChannelNativePlatform.get()}.jar"
+    val scenarios = mapOf(
+        "Both" to ("WebRtcEngine" to emptySet()),
+        "WebRtcOnly" to ("WebRtcEngine" to setOf(dataJar, "libdatachannel-java-$dataVersion.jar")),
+        "DataChannelOnly" to ("DataChannelEngine" to setOf(webrtcJar, "webrtc-java-$webrtcVersion.jar")),
+        "Fallback" to ("DataChannelEngine" to setOf(webrtcJar)),
+        "Neither" to ("unavailable" to setOf(webrtcJar, dataJar))
+    )
+    for ((name, scenario) in scenarios) {
+        val probe = tasks.register<JavaExec>("probeNativeSelection$name") {
+            dependsOn(tasks.testClasses)
+            mainClass.set("io.github.sendablemetatype.netty.channel.nethernet.engine.NativeSelectionProbe")
+            classpath = sourceSets.test.get().runtimeClasspath.filter { it.name !in scenario.second }
+            args(scenario.first)
+            jvmArgs("--enable-native-access=ALL-UNNAMED")
+        }
+        tasks.check { dependsOn(probe) }
+    }
 }
