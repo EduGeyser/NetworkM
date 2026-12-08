@@ -1,6 +1,6 @@
 # Loading both NetherNet native engines
 
-The comparison baseline is webrtc-java 1.0.1-sm.1 and Cloudburst's November 27 binding, libdatachannel-java 0.24.6.0-20261127.134949-15. The published binding manifest points to Java commit 3075809, libdatachannel 0b158812 and libjuice 67bfe890. Results below apply to those binaries unless a fork build is named.
+The comparison baseline is webrtc-java 1.0.1-sm.1 and Cloudburst's November 27 binding, libdatachannel-java 0.24.6.0-20261127.134949-15. The published binding manifest points to Java commit 3075809, libdatachannel 0b158812 and libjuice 67bfe890. Results below apply to those binaries unless a fork build is named. The fork measurements used binding version `0.24.6.0-networkm.1`.
 
 | Area | Observation and consequence |
 | --- | --- |
