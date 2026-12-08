@@ -28,6 +28,7 @@ allprojects {
         mavenLocal {
             content {
                 includeGroupAndSubgroups("io.github.sendablemetatype")
+                includeGroup("io.github.xandev641.libdatachannel")
             }
         }
     }

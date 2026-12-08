@@ -1,0 +1,3 @@
+[submodule "native/libdatachannel-java"]
+	path = native/libdatachannel-java
+	url = https://github.com/xandev641/libdatachannel-java.git
