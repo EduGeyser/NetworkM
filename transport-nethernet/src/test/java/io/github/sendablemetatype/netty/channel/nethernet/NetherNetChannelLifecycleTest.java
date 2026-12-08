@@ -387,6 +387,7 @@ class NetherNetChannelLifecycleTest {
         ChildFixture parent = new ChildFixture(null);
         ChildFixture fixture = new ChildFixture(parent.child);
         List<String> events = new ArrayList<>();
+        CountDownLatch reads = new CountDownLatch(2);
         fixture.child.pipeline().addLast(new ChannelInboundHandlerAdapter() {
             @Override
             public void channelRegistered(ChannelHandlerContext ctx) {
@@ -408,6 +409,7 @@ class NetherNetChannelLifecycleTest {
                 } finally {
                     buffer.release();
                 }
+                reads.countDown();
             }
         });
         try {
@@ -434,9 +436,9 @@ class NetherNetChannelLifecycleTest {
                 fixture.peer.open(fixture.unreliable);
             }
             fixture.reliable(0, 2);
-            fixture.child.eventLoop().submit(() -> { }).sync();
-
-            assertEquals(List.of("registered", "active", "read 1", "read 2"), events);
+            assertTrue(reads.await(2, TimeUnit.SECONDS), "Both inbound messages should arrive");
+            fixture.child.eventLoop().submit(() ->
+                    assertEquals(List.of("registered", "active", "read 1", "read 2"), events)).sync();
         } finally {
             fixture.child.close().syncUninterruptibly();
             parent.child.close().syncUninterruptibly();
