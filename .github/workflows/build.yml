@@ -87,3 +87,25 @@ jobs:
             */build/test-results/
             */build/reports/tests/
           if-no-files-found: ignore
+
+  alpine:
+    name: Alpine x86-64 libdatachannel (Java 25)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Stage the musl binding and native
+        run: native/stage-binding.sh linux-musl-x86_64
+      - name: Test engine selection and conformance on musl
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work \
+            -v "$HOME/.m2/repository:/root/.m2/repository:ro" \
+            eclipse-temurin:25-jdk-alpine@sha256:22edbb1021420ae6e248519d1af07577742314d67d4c60fcbb2e285b7e47fa78 \
+            ./gradlew --no-daemon :transport-nethernet:test \
+            -PnewestJavaVersion=25 -PdataChannelNativePlatform=linux-musl-x86_64 \
+            --tests '*EngineSelectionTest' --tests '*DataChannelEngineConformanceTest'
