@@ -44,6 +44,7 @@ dependencies {
 tasks.test {
     systemProperty("datachannel.nativeTests", dataChannelNativePlatform.isPresent.toString())
     if (dataChannelNativePlatform.isPresent) {
+        systemProperty("datachannel.nativePlatform", dataChannelNativePlatform.get())
         jvmArgs("--enable-native-access=ALL-UNNAMED")
     }
     systemProperty("webrtc.nativeTests", webrtcNativePlatform.isPresent.toString())
