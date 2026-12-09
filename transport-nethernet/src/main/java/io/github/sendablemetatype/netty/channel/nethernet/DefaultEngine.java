@@ -13,6 +13,11 @@ final class DefaultEngine {
     private DefaultEngine() {
     }
 
+    /**
+     * Creates the channel's engine using {@link EngineSelection#AUTO}. It prefers libwebrtc
+     * with its default settings when the native library loads and uses libdatachannel
+     * otherwise. On musl Linux, it selects libdatachannel directly.
+     */
     static NetherNetEngine create() {
         return NativeEngines.create(EngineSelection.AUTO);
     }

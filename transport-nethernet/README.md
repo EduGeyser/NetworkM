@@ -24,7 +24,9 @@ choices below rest on both.
 ## Usage
 
 > [!IMPORTANT]
-> Include at least one native engine for the runtime platform. See [choosing an engine](../README.md#choosing-an-engine-on-the-development-branch) for coordinates, classifiers and local builds.
+> Include at least one native engine for the runtime platform. See
+> [choosing an engine](../README.md#choosing-an-engine) for coordinates,
+> classifiers and local builds.
 
 ### Engine
 
