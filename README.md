@@ -30,8 +30,8 @@ dependencies {
 }
 ```
 
-For NetherNet, also include the WebRTC native library for your runtime platform.
-This example targets Linux x86-64:
+For NetherNet 2.0.0, also include the WebRTC native library for your runtime
+platform. This example targets Linux x86-64:
 
 ```kotlin
 dependencies {
@@ -59,20 +59,38 @@ Each classifier holds one library under its own platform name, so several can
 sit on one class path; the loader picks the one for the running platform. Linux
 classifiers of webrtc-java require glibc.
 
-### Choosing an engine on the development branch
+Development builds that use automatic fallback also need the libdatachannel
+binding and a matching native library at runtime. See
+[Choosing an engine](#choosing-an-engine) for classifiers and local setup.
 
-Server and client channels created without a caller-supplied engine use `NativeEngines.create(EngineSelection.AUTO)`. Auto prefers libwebrtc on its supported hosts, and uses libdatachannel when the preferred native cannot load. Linux JVMs running musl select libdatachannel directly. A bind or negotiation error propagates from the selected engine.
+### Choosing an engine
 
-Pass `EngineSelection.LIBWEBRTC` or `EngineSelection.LIBDATACHANNEL` to `NativeEngines.create`, and give the result to the channel's engine constructor for explicit selection. The caller owns an injected engine and must await its close. Keep using an engine supplier for channels that own their engine.
+Server and client channels created without a caller-supplied engine use
+`NativeEngines.create(EngineSelection.AUTO)`. Auto prefers libwebrtc on its
+supported hosts and uses libdatachannel when the preferred native cannot load.
+Linux JVMs running musl select libdatachannel directly. A bind or negotiation
+error propagates from the selected engine.
 
-The development binding has the Maven coordinate `io.github.xandev641.libdatachannel:libdatachannel-java:0.24.6.0-networkm.2`. Stage the pinned source for local builds:
+To require a provider, pass `EngineSelection.LIBWEBRTC` or
+`EngineSelection.LIBDATACHANNEL` to `NativeEngines.create` and give the result
+to the channel's engine constructor. The caller owns an injected engine and
+must await its close. Use an engine supplier when the channel owns the engine.
+
+Until the libdatachannel binding is published, stage the pinned source locally
+for `io.github.xandev641.libdatachannel:libdatachannel-java:0.24.6.0-networkm.2`.
+For example, on macOS ARM64:
 
 ```sh
 git submodule update --init --recursive
 native/stage-binding.sh macos-arm64
 ```
 
-With no argument the script stages the Java API. A classifier argument also builds its native and a matching `libdatachannel-java-arch-detect` bundle. Use the binding's classifier dependency or the bundle at runtime. The bundle contains the classifiers staged together in that publication. Fork classifier JARs store the library under `<classifier>/native/`, so multiple classifiers can be shaded together. Build each from the same pinned source revision.
+With no argument the script stages the Java API. A classifier argument also
+builds its native and a matching `libdatachannel-java-arch-detect` bundle. Use
+the binding's classifier dependency or the bundle at runtime. The bundle
+contains the classifiers staged together in that publication. Fork classifier
+JARs store the library under `<classifier>/native/`, so multiple classifiers
+can be shaded together. Build each from the same pinned source revision.
 
 | Host | libdatachannel classifier |
 | --- | --- |
@@ -83,11 +101,32 @@ With no argument the script stages the Java API. A classifier argument also buil
 | FreeBSD with a Java 25 runtime | `freebsd-x86_64`, `freebsd-aarch64`; Ports-based host builds for `freebsd-ppc64` and `freebsd-ppc64le` |
 | Additional Linux Java 25 ports | Native host builds, e.g. `linux-glibc-armv7`, `linux-glibc-riscv64`, `linux-glibc-ppc64le`, `linux-glibc-s390x` |
 
-FreeBSD and additional Linux classifiers need a matching host C/C++ toolchain, CMake, OpenSSL development headers and a JDK for the binding build. Android has a separate AAR and runs ART. iOS requires a native application runtime and packaging. NetworkM itself requires a Java 25 runtime. Neither mobile target has been qualified for NetworkM.
+FreeBSD and additional Linux classifiers need a matching host C/C++ toolchain,
+CMake, OpenSSL development headers and a JDK for the binding build. Android has
+a separate AAR and runs ART. iOS requires a native application runtime and
+packaging. NetworkM itself requires a Java 25 runtime. Neither mobile target
+has been qualified for NetworkM.
 
-For a working Linux or FreeBSD Java 25 port without a predefined Gradle classifier, stage the Java API with `native/stage-binding.sh`. In `native/libdatachannel-java`, run `sh jni/build-posix.sh "$classifier" 0.24.6.0-networkm.2 Release 2` with the host's OS, libc where applicable, and CPU classifier. Start the JVM with `-Djava.library.path=/absolute/path/to/build/dockcross/<classifier>/native`. The binding also accepts an absolute library filename in `-Dlibdatachannel.native.datachannel-java.path`. Both paths allow a consumer to provide a matching native independently of the bundled classifier list.
+The manual build below for additional Linux and FreeBSD targets is untested in
+NetworkM CI. On a host with a working Java 25 port and no predefined Gradle
+classifier, stage the Java API with `native/stage-binding.sh`. Then run the
+following from `native/libdatachannel-java`, setting `classifier` to match
+the host OS, libc where applicable, and CPU:
 
-Use `-PdataChannelNativePlatform=macos-arm64` to run the common engine conformance suite. Also set `-PwebrtcNativePlatform=macos-aarch64` for cross-engine negotiation and shutdown tests. See [native co-loading](docs/native-co-loading.md) for the binary audit and its runtime coverage.
+```sh
+sh jni/build-posix.sh "$classifier" 0.24.6.0-networkm.2 Release 2
+```
+
+Start the JVM with
+`-Djava.library.path=/absolute/path/to/build/dockcross/<classifier>/native`.
+The binding also accepts an absolute library filename in
+`-Dlibdatachannel.native.datachannel-java.path`. Both paths let a consumer
+provide a matching native independently of the bundled classifier list.
+
+Use `-PdataChannelNativePlatform=macos-arm64` to run the common engine
+conformance suite. Also set `-PwebrtcNativePlatform=macos-aarch64` for
+cross-engine negotiation and shutdown tests. See
+[native co-loading](docs/native-co-loading.md) for how to check compatibility.
 
 Java 25 to 27 print a warning when the native library loads, and a future Java
 release will block the load, unless native access is enabled. Pass

@@ -1,24 +1,48 @@
 # Loading both NetherNet native engines
 
-The comparison baseline is webrtc-java 1.0.1-sm.1 and Cloudburst's November 27 binding, libdatachannel-java 0.24.6.0-20261127.134949-15. The published binding manifest points to Java commit 3075809, libdatachannel 0b158812 and libjuice 67bfe890. Results below apply to those binaries unless a fork build is named. The fork measurements used binding version `0.24.6.0-networkm.1`.
+## What keeps the engines independent
 
-| Area | Observation and consequence |
-| --- | --- |
-| C and C++ lookup | The common Linux glibc and Windows binaries for x86-64 and ARM64, and the macOS ARM64 binaries, share only JNI_OnLoad and JNI_OnUnload as defined exports. On macOS x86-64 there are also 12 common weak libc++ RTTI names. Both Mach-O libraries use two-level namespaces. The fork restricts ELF and Mach-O exports to the JNI bridge. |
-| Bundled code | WebRTC ships BoringSSL and dcSCTP internally. Libdatachannel uses OpenSSL, libjuice and usrsctp. The inspected WebRTC binaries export no OpenSSL, usrsctp or libjuice entry points. The original Darwin libdatachannel build exports many symbols from its bundled OpenSSL. Linux libdatachannel resolves libssl.so.3 and libcrypto.so.3 from the host. |
-| Singletons and teardown | Each stack owns its threads, callbacks and native objects. The libdatachannel JVM binding has process-wide SCTP tuning and a native log threshold. An engine should leave those settings alone and close only its peers, listeners and monitors. JNI_OnUnload cleans up the library runtime. Hot unload across plugin classloaders needs separate testing. |
-| Process resources | The two engines still share file descriptors, CPU, address space, and UDP port ownership. Independent listeners binding the same address and port can conflict. The upstream musl binding changes the default pthread stack size at initialization, which can affect threads created later in the process. |
-| JNI and FFM | Each binding has a distinct library basename and Java package. JNI lifecycle hooks are resolved through the loaded library's handle. The adapter calls the bindings from Java and passes SDP, candidates and payload bytes across the interface. It passes no native pointers between engines. FFM consumers must use the owning library and its exact ABI, and cannot rely on unqualified process-wide C symbol lookup for these JNI artifacts. |
-| TLS and allocation | DTLS credentials and buffers remain owned by their respective libraries. Never call one provider's destructor, allocator or free function on another provider's objects. Linux WebRTC has three undefined weak BoringSSL allocator hooks. The matched libdatachannel binaries define none of them. A host that interposes those symbols introduces another variable. |
+The libwebrtc and libdatachannel JNI bindings have distinct library names and
+Java packages. The JVM resolves `JNI_OnLoad` and `JNI_OnUnload` through
+each loaded library's handle. The adapters pass SDP, ICE candidates and
+payload bytes across the Java engine interface. Native pointers, DTLS
+credentials and buffers stay with the library that created them. Use that
+library to free its objects. Consumers using the Foreign Function & Memory API
+need the owning library's handle and its exact ABI for native calls.
 
-On a macOS ARM64 JDK 27, fresh JVMs loaded the pinned releases in each order. Each JVM completed two rounds of ICE, DTLS and SCTP with a libwebrtc offerer and libdatachannel answerer and verified binary bytes in both directions. With -Xcheck:jni the libdatachannel callbacks produced an exception-check warning. It also reproduced with only libdatachannel loaded. These runs did not exercise plugin unload, other processes with custom allocator hooks or the Linux and Windows loaders.
+Libwebrtc bundles BoringSSL and dcSCTP. Libdatachannel uses OpenSSL, libjuice
+and usrsctp. The libdatachannel binding build limits exports on ELF and Mach-O
+to the JNI bridge to reduce the chance of those native dependencies colliding.
+Check whether a build includes a dependency or resolves it from the host, since
+updating the host library or changing the linker can affect co-loading.
 
-The macOS ARM64 fork build exports 86 JNI symbols. Its only shared exports with webrtc-java’s 81 are the two lifecycle hooks. Its dynamic dependencies are libc++ and libSystem. The staged macOS ARM64 classifier uses source-built static OpenSSL 3.6.3 with both the JNI and OpenSSL targets set to macOS 11. The resulting Mach-O records a minimum OS of 11.0. It was exercised on macOS 26; older macOS releases were not directly tested.
+## What engines share
 
-The CI-built fork binaries for Windows x86-64 and ARM64, Linux glibc x86-64 and ARM64, and macOS x86-64 also export 86 JNI names each. Comparing each with its matching webrtc-java binary found only `JNI_OnLoad` and `JNI_OnUnload` in common. In particular the original Intel macOS weak RTTI overlap disappears. Windows imports system and UCRT libraries including Crypt32 for trust roots. Linux uses the host's OpenSSL 3 shared libraries. The two musl Linux and two FreeBSD binaries likewise export 86 names each and have no matching libwebrtc classifier. [Native artifacts and build logs](https://github.com/xandev641/libdatachannel-java/actions/runs/47149668030)
+Each engine closes its own peers, listeners and monitors. Keep the binding's
+process-wide SCTP settings and native log threshold as configured by the host.
+The native library's `JNI_OnUnload` handles runtime cleanup. Verify plugin
+classloader unload separately if the host supports hot reload.
 
-**The reviewed pair successfully co-loaded on every overlapping classifier.** Fresh Java 25 processes explicitly initialized the engines in each order on Linux glibc, Windows and macOS, each on x86-64 and ARM64. Every order created, connected and closed two successive peer pairs. Each exchanged binary SCTP payloads in both directions. The macOS ARM64 runs loaded both libraries from the final shaded EduGeyser standalone JAR. Hosting and JVM differences such as additional JNI libraries, altered search paths or hot-reloading plugin classloaders remain outside those tests. [Cross-platform exchange](https://github.com/xandev641/libdatachannel-java/actions/runs/47156486543) · [Windows ARM64 exchange with the matching JDK](https://github.com/xandev641/libdatachannel-java/actions/runs/47157067062)
+The engines also share file descriptors, CPU, address space and UDP port
+ownership. Binding independent listeners to the same UDP address and port
+can fail. On musl, the libdatachannel binding can raise the default pthread
+stack size at initialization, affecting threads created later in the process.
 
-The NetworkM suite additionally exchanges reliable and unreliable messages through the abstract engines in both offerer roles, closes the second engine and then reuses the survivor. Re-run it on each target after changing a dependency, linker setting or TLS runtime. Inspect ELF dependencies and exports with readelf, Mach-O with otool and nm, and PE with dumpbin or llvm-readobj. Binary inspection cannot establish runtime behavior on an untested host.
+## Rechecking a build
 
-References include [Cloudburst's version catalog](https://github.com/CloudburstMC/Network/blob/9fa29ab411571fd0b0b75ab74c7fe76ac40a8e80/gradle/libs.versions.toml), [pinned JNI lifecycle](https://github.com/opencollab-incubator/libdatachannel-java/blob/3075809d248e2a2abb9ab804f02f32ab6302ccc5/jni/src/init.cpp), [OpenJDK library lifecycle](https://github.com/openjdk/jdk/blob/master/src/java.base/share/native/libjava/NativeLibraries.c).
+Repeat these checks for each target after changing a native dependency, linker
+setting or TLS runtime:
+
+1. Inspect dependencies and exported symbols in both binaries. Use `readelf`
+   for ELF, `otool` and `nm` for Mach-O, or `dumpbin` or `llvm-readobj`
+   for PE. Check shared exports, host library dependencies and weak allocator
+   hooks that the host might override.
+2. Load both engines in fresh JVMs, once in each order. Exercise negotiation,
+   bidirectional data exchange and shutdown with the actual runtime artifacts.
+3. Run the NetworkM suite with both native classifiers as described in
+   [Choosing an engine](../README.md#choosing-an-engine). It exchanges reliable
+   and unreliable messages with each engine acting as offerer, then checks
+   that the surviving engine still works after the other closes.
+
+See the [OpenJDK native library loader](https://github.com/openjdk/jdk/blob/master/src/java.base/share/classes/jdk/internal/loader/NativeLibraries.java)
+for the JVM library lifecycle.
