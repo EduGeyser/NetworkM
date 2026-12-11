@@ -53,6 +53,8 @@ final class DataChannelEndpoint implements DataChannelIceEndpoint {
     private final Set<Monitor> monitors = new LinkedHashSet<>();
     // Native calls can block. Submission from an event loop only takes the short queue lock (this).
     private final Object nativeState = new Object();
+    // Accessed under nativeState, along with bound and failed.
+    private final AddressCache addressCache = new AddressCache();
     private CompletableFuture<?> tail = CompletableFuture.completedFuture(null);
     private volatile CompletableFuture<Void> closed;
     private List<String> relays = List.of();
@@ -288,13 +290,17 @@ final class DataChannelEndpoint implements DataChannelIceEndpoint {
         return failure;
     }
 
-    private void apply(String action, Runnable operation) {
-        query(() -> {
+    private synchronized void apply(String action, Runnable operation) {
+        if (closed != null) {
+            LOG.debug("Could not {} on the closed ICE endpoint", action);
+            return;
+        }
+        enqueue(() -> {
             operation.run();
             return null;
         }).whenComplete((ignored, error) -> {
             if (error != null) {
-                LOG.debug("Could not {} on the ICE endpoint", action, error);
+                LOG.warn("Could not {} on the ICE endpoint", action, error);
             }
         });
     }
@@ -317,9 +323,27 @@ final class DataChannelEndpoint implements DataChannelIceEndpoint {
     }
 
     private List<InetAddress> addresses() {
-        if (!config.addresses().isEmpty()) {
-            return config.addresses();
+        return addressCache.resolve(config.addresses(), System.nanoTime(), DataChannelEndpoint::systemAddresses);
+    }
+
+    static final class AddressCache {
+        private static final long TTL_NANOS = Duration.ofSeconds(1).toNanos();
+        private List<InetAddress> snapshot;
+        private long readAt;
+
+        List<InetAddress> resolve(List<InetAddress> configured, long now, Supplier<List<InetAddress>> discover) {
+            if (!configured.isEmpty()) {
+                return configured;
+            }
+            if (snapshot == null || now - readAt >= TTL_NANOS) {
+                snapshot = discover.get();
+                readAt = now;
+            }
+            return snapshot;
         }
+    }
+
+    private static List<InetAddress> systemAddresses() {
         List<InetAddress> addresses = new ArrayList<>();
         try {
             var interfaces = NetworkInterface.getNetworkInterfaces();
@@ -333,7 +357,7 @@ final class DataChannelEndpoint implements DataChannelIceEndpoint {
         } catch (SocketException e) {
             throw new IllegalStateException("Cannot enumerate local ICE addresses", e);
         }
-        return addresses.isEmpty() ? List.of(InetAddress.getLoopbackAddress()) : addresses;
+        return addresses.isEmpty() ? List.of(InetAddress.getLoopbackAddress()) : List.copyOf(addresses);
     }
 
     private InetSocketAddress bindForMonitor(InetSocketAddress server) {
