@@ -477,6 +477,14 @@ public abstract class EngineConformanceTest {
 
     // Helpers
 
+    protected Peer newAnswerer() {
+        return engine.createPeer(answererConfig(), new Side("server"));
+    }
+
+    protected DataLink connectedReliableLink() throws Exception {
+        return connect(true, answererConfig()).client.links.get(RELIABLE);
+    }
+
     private Pair connect(boolean trickle, PeerConfig serverConfig) throws Exception {
         return connect(trickle, config(Role.OFFERER), serverConfig);
     }

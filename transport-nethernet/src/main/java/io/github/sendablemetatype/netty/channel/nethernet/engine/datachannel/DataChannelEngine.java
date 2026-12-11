@@ -19,7 +19,8 @@ import java.util.concurrent.Executors;
 
 /** A libdatachannel engine. The binding shares its native runtime across engines in this JVM. */
 public final class DataChannelEngine implements NetherNetEngine {
-    private final ExecutorService control = Executors.newCachedThreadPool(
+    private static final int CONTROL_THREADS = Math.clamp(Runtime.getRuntime().availableProcessors(), 2, 8);
+    private final ExecutorService control = Executors.newFixedThreadPool(CONTROL_THREADS,
             Thread.ofPlatform().daemon().name("nethernet-datachannel-", 0).factory());
     private final Map<Object, Peer> peers = new HashMap<>();
     private final Map<Object, CompletableFuture<IceEndpoint>> endpoints = new HashMap<>();
