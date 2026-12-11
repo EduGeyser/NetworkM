@@ -30,6 +30,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
 
 final class DataChannelPeer implements Peer {
+    private static final int TASKS_PER_DRAIN = 64;
     private static final InternalLogger log = InternalLoggerFactory.getInstance(DataChannelPeer.class);
 
     private final PeerConfig config;
@@ -147,6 +148,7 @@ final class DataChannelPeer implements Peer {
             connection.setRemoteDescription(DataChannelSdp.withoutIdentity(sdp), type);
         } catch (RuntimeException e) {
             // Native diagnostics can include portions of the SDP, including credentials.
+            log.debug("libdatachannel refused the remote {} ({})", type, e.getClass().getName());
             throw new RemoteDescriptionRejectedException("libdatachannel refused the remote " + type);
         }
         remoteDescriptionApplied = true;
@@ -255,14 +257,19 @@ final class DataChannelPeer implements Peer {
     }
 
     private void drain() {
-        while (true) {
+        for (int completed = 0; ; completed++) {
             Runnable task;
             synchronized (tasks) {
-                task = tasks.pollFirst();
-                if (task == null) {
+                if (tasks.isEmpty()) {
                     draining = false;
                     return;
                 }
+                if (completed == TASKS_PER_DRAIN) {
+                    // Keep ownership of this queue but give waiting peers and endpoints a turn.
+                    control.execute(this::drain);
+                    return;
+                }
+                task = tasks.removeFirst();
             }
             try {
                 task.run();

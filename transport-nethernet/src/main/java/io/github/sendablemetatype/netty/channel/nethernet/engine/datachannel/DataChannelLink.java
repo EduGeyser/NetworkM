@@ -4,6 +4,8 @@ import io.github.sendablemetatype.netty.channel.nethernet.engine.ChannelParamete
 import io.github.sendablemetatype.netty.channel.nethernet.engine.CloseCause;
 import io.github.sendablemetatype.netty.channel.nethernet.engine.DataLink;
 import io.github.sendablemetatype.netty.channel.nethernet.engine.DataLinkClosedException;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.util.internal.logging.InternalLogger;
 import io.netty.util.internal.logging.InternalLoggerFactory;
 import tel.schich.libdatachannel.DataChannel;
@@ -144,12 +146,21 @@ final class DataChannelLink implements DataLink {
                 refusal = new IllegalStateException("The libdatachannel send queue is full");
             }
             if (refusal == null) {
-                ByteBuffer copy = ByteBuffer.allocateDirect(length).put(message.duplicate()).flip();
+                ByteBuf copy = PooledByteBufAllocator.DEFAULT.directBuffer(length, length);
+                boolean submitted = false;
                 pendingBytes += length;
-                if (peer.submit(() -> sendCopy(copy, completion))) {
-                    return;
+                try {
+                    copy.writeBytes(message.duplicate());
+                    submitted = peer.submit(() -> sendCopy(copy, completion));
+                    if (submitted) {
+                        return;
+                    }
+                } finally {
+                    if (!submitted) {
+                        pendingBytes -= length;
+                        copy.release();
+                    }
                 }
-                pendingBytes -= length;
                 refusal = DataChannelPeer.closed();
             }
         }
@@ -166,27 +177,32 @@ final class DataChannelLink implements DataLink {
         return open ? null : new IllegalStateException("The libdatachannel link is still connecting");
     }
 
-    private void sendCopy(ByteBuffer copy, Consumer<Throwable> completion) {
+    private void sendCopy(ByteBuf copy, Consumer<Throwable> completion) {
+        int length = copy.readableBytes();
         Throwable refusal;
-        synchronized (this) {
-            refusal = refusal();
-        }
-        if (refusal == null) {
-            try {
-                channel.sendMessage(copy);
-            } catch (RuntimeException e) {
-                // SCTP can end before native teardown marks the link closed.
-                CloseCause cause = peer.closeCause(channel.isOpen() ? null : CloseCause.REMOTE_CLOSED);
-                if (cause == null) {
-                    refusal = e;
-                } else {
-                    closed(cause);
-                    refusal = new DataLinkClosedException(cause);
+        try {
+            synchronized (this) {
+                refusal = refusal();
+            }
+            if (refusal == null) {
+                try {
+                    channel.sendMessage(copy.nioBuffer());
+                } catch (RuntimeException e) {
+                    // SCTP can end before native teardown marks the link closed.
+                    CloseCause cause = peer.closeCause(channel.isOpen() ? null : CloseCause.REMOTE_CLOSED);
+                    if (cause == null) {
+                        refusal = e;
+                    } else {
+                        closed(cause);
+                        refusal = new DataLinkClosedException(cause);
+                    }
                 }
             }
+        } finally {
+            copy.release();
         }
         try {
-            sampleQueue(copy.remaining());
+            sampleQueue(length);
         } finally {
             complete(completion, refusal);
         }
